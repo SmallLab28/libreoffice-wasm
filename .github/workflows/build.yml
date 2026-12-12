@@ -53,12 +53,6 @@ jobs:
           free -h
           df -h /
 
-      - name: Free runner disk space
-        run: |
-          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
-            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
-          df -h /
-
       - name: Install build dependencies
         run: |
           sudo apt-get update -q
@@ -130,15 +124,24 @@ jobs:
       - name: Compile LibreOffice
         id: make
         run: |
+          set -o pipefail
           source /home/runner/emsdk/emsdk_env.sh
           cd /home/runner/lo
           rc=0
-          timeout 285m make > make.log 2>&1 || rc=$?
+          if timeout 285m make 2>&1 | tee make.log; then
+            rc=0
+          else
+            rc=$?
+          fi
           tail -40 make.log
           ccache -s
           df -h /
-          if [ "$rc" = 0 ] && make >> make.log 2>&1; then
-            echo "done=1" >> "$GITHUB_OUTPUT"
+          if [ "$rc" = 0 ]; then
+            if make 2>&1 | tee -a make.log; then
+              echo "done=1" >> "$GITHUB_OUTPUT"
+            else
+              echo "done=0" >> "$GITHUB_OUTPUT"
+            fi
           else
             echo "done=0" >> "$GITHUB_OUTPUT"
           fi
@@ -201,4 +204,6 @@ jobs:
         run: |
           echo "LibreOffice build did not finish. See the build logs artifact."
           exit 1
+
+
 
