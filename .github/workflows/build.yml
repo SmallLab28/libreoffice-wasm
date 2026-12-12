@@ -1,0 +1,204 @@
+name: Build LibreOffice WASM runtime
+
+on:
+  workflow_dispatch:
+    inputs:
+      runner:
+        description: Runner to use; ARM is the free public default, x64 is the fallback
+        type: choice
+        required: true
+        default: ubuntu-24.04-arm
+        options:
+          - ubuntu-24.04-arm
+          - ubuntu-24.04
+  push:
+    paths:
+      - .github/workflows/build.yml
+
+permissions:
+  contents: write
+
+concurrency:
+  group: libreoffice-wasm-build
+  cancel-in-progress: false
+
+env:
+  UPSTREAM_REF: 18e5ca261d6649fcbf29955453eb429f66d91f66
+  LO_COMMIT: 7528c0d406012e10c6ce34c3f24bf277302ec695
+  EMSDK_VERSION: 4.0.10
+  CCACHE_DIR: /home/runner/.ccache
+  CCACHE_MAXSIZE: 8G
+  CCACHE_COMPRESS: '1'
+  CCACHE_COMPRESSLEVEL: '6'
+  TARBALLS: /home/runner/lo-tarballs
+
+jobs:
+  build:
+    name: Build LibreOffice WASM
+    runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
+    timeout-minutes: 355
+
+    steps:
+      - name: Check out pinned LibreOffice WASM build recipe
+        uses: actions/checkout@v4
+        with:
+          repository: eze-paz/libreoffice-wasm
+          ref: 18e5ca261d6649fcbf29955453eb429f66d91f66
+          path: libreoffice-wasm
+
+      - name: Show runner capacity
+        run: |
+          uname -m
+          nproc
+          free -h
+          df -h /
+
+      - name: Free runner disk space
+        run: |
+          sudo rm -rf /usr/share/dotnet /usr/local/lib/android /opt/ghc /usr/local/.ghcup \
+            /opt/hostedtoolcache/CodeQL /usr/local/share/boost /usr/share/swift || true
+          df -h /
+
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update -q
+          sudo apt-get install -y -q --no-install-recommends \
+            autoconf automake bison ccache flex gettext gperf libtool pkg-config nasm cmake ninja-build \
+            libarchive-zip-perl libfont-ttf-perl libxml-parser-perl libxml2-utils xsltproc \
+            libxml2-dev libxslt1-dev libnss3-dev libssl-dev libfontconfig-dev libfreetype-dev \
+            zlib1g-dev uuid-dev libcups2-dev libkrb5-dev libxrandr-dev python3-dev zip unzip
+
+      - name: Restore Emscripten cache
+        id: emsdk-cache
+        uses: actions/cache/restore@v4
+        with:
+          path: /home/runner/emsdk
+          key: emsdk-4.0.10-${{ runner.arch }}-v1
+
+      - name: Install Emscripten
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        run: |
+          git clone --depth 1 https://github.com/emscripten-core/emsdk /home/runner/emsdk
+          cd /home/runner/emsdk
+          ./emsdk install "$EMSDK_VERSION"
+          ./emsdk activate "$EMSDK_VERSION"
+
+      - name: Save Emscripten cache
+        if: steps.emsdk-cache.outputs.cache-hit != 'true'
+        uses: actions/cache/save@v4
+        with:
+          path: /home/runner/emsdk
+          key: emsdk-4.0.10-${{ runner.arch }}-v1
+
+      - name: Restore compiler and dependency caches
+        uses: actions/cache/restore@v4
+        with:
+          path: |
+            /home/runner/.ccache
+            /home/runner/lo-tarballs
+          key: lo-${{ runner.arch }}-7528c0d406012e10c6ce34c3f24bf277302ec695-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-${{ github.run_id }}
+          restore-keys: |
+            lo-${{ runner.arch }}-7528c0d406012e10c6ce34c3f24bf277302ec695-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-
+            lo-${{ runner.arch }}-7528c0d406012e10c6ce34c3f24bf277302ec695-
+
+      - name: Fetch and patch LibreOffice source
+        run: |
+          mkdir -p "$TARBALLS" /home/runner/lo
+          cd /home/runner/lo
+          git init -q
+          git remote add origin https://github.com/LibreOffice/core.git
+          git fetch -q --depth 1 origin "$LO_COMMIT"
+          git checkout -q FETCH_HEAD
+          git apply "$GITHUB_WORKSPACE/libreoffice-wasm/build/lo-source.patch"
+          for patch in "$GITHUB_WORKSPACE"/libreoffice-wasm/build/patches/*.patch; do
+            [ -e "$patch" ] || continue
+            git apply "$patch"
+          done
+          git status --short
+
+      - name: Configure LibreOffice
+        run: |
+          source /home/runner/emsdk/emsdk_env.sh
+          cd /home/runner/lo
+          sed "s/^--with-parallelism=.*/--with-parallelism=$(nproc)/" \
+            "$GITHUB_WORKSPACE/libreoffice-wasm/build/autogen.input" > autogen.input
+          echo "--with-external-tar=$TARBALLS" >> autogen.input
+          ccache -z
+          ./autogen.sh > autogen.log 2>&1 || { tail -60 autogen.log; exit 1; }
+          tail -5 autogen.log
+
+      - name: Compile LibreOffice
+        id: make
+        run: |
+          source /home/runner/emsdk/emsdk_env.sh
+          cd /home/runner/lo
+          rc=0
+          timeout 285m make > make.log 2>&1 || rc=$?
+          tail -40 make.log
+          ccache -s
+          df -h /
+          if [ "$rc" = 0 ] && make >> make.log 2>&1; then
+            echo "done=1" >> "$GITHUB_OUTPUT"
+          else
+            echo "done=0" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Save compiler and dependency caches
+        if: always()
+        uses: actions/cache/save@v4
+        with:
+          path: |
+            /home/runner/.ccache
+            /home/runner/lo-tarballs
+          key: lo-${{ runner.arch }}-7528c0d406012e10c6ce34c3f24bf277302ec695-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-${{ github.run_id }}
+
+      - name: Upload build logs
+        if: always()
+        uses: actions/upload-artifact@v4
+        with:
+          name: libreoffice-wasm-build-logs
+          path: |
+            /home/runner/lo/autogen.log
+            /home/runner/lo/make.log
+          if-no-files-found: ignore
+          retention-days: 14
+
+      - name: Prepare individual runtime files
+        if: steps.make.outputs.done == '1'
+        run: |
+          set -euo pipefail
+          src=/home/runner/lo/instdir/program
+          out=/home/runner/out
+          build="$GITHUB_WORKSPACE/libreoffice-wasm/build"
+          mkdir -p "$out"
+          node "$build/coopwait.cjs" "$src/soffice.wasm" "$out/soffice.wasm.coop"
+          node "$build/exportglobals.cjs" "$out/soffice.wasm.coop" "$out/soffice.wasm"
+          rm "$out/soffice.wasm.coop"
+          node "$build/patchglue.cjs" "$src/soffice.js" "$out/soffice.js"
+          cp "$src/soffice.data" "$src/soffice.data.js.metadata" "$out/"
+          node "$build/lazydata.cjs" "$out"
+          cd "$out"
+          sha256sum soffice.* > SHA256SUMS
+          ls -lah
+
+      - name: Publish loose runtime files as release assets
+        if: steps.make.outputs.done == '1'
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd /home/runner/out
+          tag="wasm-build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "LibreOffice WASM build $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            --notes "Built from LibreOffice $LO_COMMIT with the pinned WASM recipe $UPSTREAM_REF." \
+            soffice.js soffice.wasm soffice.data soffice.data.js.metadata soffice.lazy SHA256SUMS
+
+      - name: Fail if compilation did not finish
+        if: steps.make.outputs.done != '1'
+        run: |
+          echo "LibreOffice build did not finish. See the build logs artifact."
+          exit 1
+
