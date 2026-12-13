@@ -1,10 +1,10 @@
-name: Build LibreOffice WASM runtime
+name: Build split LibreOffice WASM modules
 
 on:
   workflow_dispatch:
     inputs:
       runner:
-        description: Runner to use; ARM is the free public default, x64 is the fallback
+        description: Runner to use for each module build
         type: choice
         required: true
         default: ubuntu-24.04-arm
@@ -34,9 +34,26 @@ env:
 
 jobs:
   build:
-    name: Build LibreOffice WASM
+    name: Build ${{ matrix.label }} WASM
     runs-on: ${{ inputs.runner || 'ubuntu-24.04-arm' }}
     timeout-minutes: 355
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - module: writer
+            label: Word
+            package: word-pdf.zip
+          - module: calc
+            label: Excel
+            package: excel-pdf.zip
+          - module: impress
+            label: PowerPoint
+            package: ppt-pdf.zip
+
+    env:
+      WASM_MODULE: ${{ matrix.module }}
+      PACKAGE_NAME: ${{ matrix.package }}
 
     steps:
       - name: Check out pinned LibreOffice WASM build recipe
@@ -52,6 +69,7 @@ jobs:
           nproc
           free -h
           df -h /
+          echo "Building LibreOffice module: $WASM_MODULE"
 
       - name: Install build dependencies
         run: |
@@ -67,7 +85,7 @@ jobs:
         uses: actions/cache/restore@v4
         with:
           path: /home/runner/emsdk
-          key: emsdk-4.0.10-${{ runner.arch }}-v1
+          key: emsdk-${{ env.EMSDK_VERSION }}-${{ runner.arch }}-${{ matrix.module }}-v1
 
       - name: Install Emscripten
         if: steps.emsdk-cache.outputs.cache-hit != 'true'
@@ -82,7 +100,7 @@ jobs:
         uses: actions/cache/save@v4
         with:
           path: /home/runner/emsdk
-          key: emsdk-4.0.10-${{ runner.arch }}-v1
+          key: emsdk-${{ env.EMSDK_VERSION }}-${{ runner.arch }}-${{ matrix.module }}-v1
 
       - name: Restore compiler and dependency caches
         uses: actions/cache/restore@v4
@@ -90,10 +108,10 @@ jobs:
           path: |
             /home/runner/.ccache
             /home/runner/lo-tarballs
-          key: lo-${{ runner.arch }}-7528c0d406012e10c6ce34c3f24bf277302ec695-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-${{ github.run_id }}
+          key: lo-${{ matrix.module }}-${{ runner.arch }}-${{ env.LO_COMMIT }}-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-${{ github.run_id }}
           restore-keys: |
-            lo-${{ runner.arch }}-7528c0d406012e10c6ce34c3f24bf277302ec695-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-
-            lo-${{ runner.arch }}-7528c0d406012e10c6ce34c3f24bf277302ec695-
+            lo-${{ matrix.module }}-${{ runner.arch }}-${{ env.LO_COMMIT }}-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-
+            lo-${{ matrix.module }}-${{ runner.arch }}-${{ env.LO_COMMIT }}-
 
       - name: Fetch and patch LibreOffice source
         run: |
@@ -110,12 +128,18 @@ jobs:
           done
           git status --short
 
-      - name: Configure LibreOffice
+      - name: Configure LibreOffice for one module
         run: |
+          set -euo pipefail
           source /home/runner/emsdk/emsdk_env.sh
           cd /home/runner/lo
-          sed "s/^--with-parallelism=.*/--with-parallelism=$(nproc)/" \
-            "$GITHUB_WORKSPACE/libreoffice-wasm/build/autogen.input" > autogen.input
+          input="$GITHUB_WORKSPACE/libreoffice-wasm/build/autogen.input"
+          grep -q '^--with-wasm-module=' "$input"
+          sed \
+            -e "s/^--with-parallelism=.*/--with-parallelism=$(nproc)/" \
+            -e "s/^--with-wasm-module=.*/--with-wasm-module=$WASM_MODULE/" \
+            "$input" > autogen.input
+          grep -E '^--with-(parallelism|wasm-module)=' autogen.input
           echo "--with-external-tar=$TARBALLS" >> autogen.input
           ccache -z
           ./autogen.sh > autogen.log 2>&1 || { tail -60 autogen.log; exit 1; }
@@ -137,6 +161,7 @@ jobs:
           ccache -s
           df -h /
           if [ "$rc" = 0 ]; then
+            # The pinned recipe requires a second make pass after the module-specific configure.
             if make 2>&1 | tee -a make.log; then
               echo "done=1" >> "$GITHUB_OUTPUT"
             else
@@ -153,20 +178,20 @@ jobs:
           path: |
             /home/runner/.ccache
             /home/runner/lo-tarballs
-          key: lo-${{ runner.arch }}-7528c0d406012e10c6ce34c3f24bf277302ec695-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-${{ github.run_id }}
+          key: lo-${{ matrix.module }}-${{ runner.arch }}-${{ env.LO_COMMIT }}-${{ hashFiles('libreoffice-wasm/build/autogen.input') }}-${{ github.run_id }}
 
-      - name: Upload build logs
+      - name: Upload ${{ matrix.label }} build logs
         if: always()
         uses: actions/upload-artifact@v4
         with:
-          name: libreoffice-wasm-build-logs
+          name: logs-${{ matrix.module }}
           path: |
             /home/runner/lo/autogen.log
             /home/runner/lo/make.log
           if-no-files-found: ignore
           retention-days: 14
 
-      - name: Prepare individual runtime files
+      - name: Prepare and zip module runtime
         if: steps.make.outputs.done == '1'
         run: |
           set -euo pipefail
@@ -181,29 +206,82 @@ jobs:
           cp "$src/soffice.data" "$src/soffice.data.js.metadata" "$out/"
           node "$build/lazydata.cjs" "$out"
           cd "$out"
-          sha256sum soffice.* > SHA256SUMS
-          ls -lah
+          printf 'module=%s\nLibreOffice=%s\nrecipe=%s\n' "$WASM_MODULE" "$LO_COMMIT" "$UPSTREAM_REF" > BUILD_INFO.txt
+          sha256sum soffice.* BUILD_INFO.txt > SHA256SUMS
+          zip -9 "$GITHUB_WORKSPACE/$PACKAGE_NAME" soffice.* BUILD_INFO.txt SHA256SUMS
+          ls -lah "$GITHUB_WORKSPACE/$PACKAGE_NAME"
 
-      - name: Publish loose runtime files as release assets
+      - name: Upload module ZIP
         if: steps.make.outputs.done == '1'
-        env:
-          GH_TOKEN: ${{ github.token }}
-        run: |
-          cd /home/runner/out
-          tag="wasm-build-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
-          gh release create "$tag" \
-            --repo "$GITHUB_REPOSITORY" \
-            --prerelease \
-            --target "$GITHUB_SHA" \
-            --title "LibreOffice WASM build $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
-            --notes "Built from LibreOffice $LO_COMMIT with the pinned WASM recipe $UPSTREAM_REF." \
-            soffice.js soffice.wasm soffice.data soffice.data.js.metadata soffice.lazy SHA256SUMS
+        uses: actions/upload-artifact@v4
+        with:
+          name: runtime-${{ matrix.module }}
+          path: ./${{ matrix.package }}
+          if-no-files-found: error
+          retention-days: 14
 
       - name: Fail if compilation did not finish
         if: steps.make.outputs.done != '1'
         run: |
-          echo "LibreOffice build did not finish. See the build logs artifact."
+          echo "LibreOffice $WASM_MODULE build did not finish. See its build logs artifact."
           exit 1
 
+  publish:
+    name: Publish three module ZIPs
+    needs: build
+    runs-on: ubuntu-latest
+    steps:
+      - name: Download module ZIP artifacts
+        uses: actions/download-artifact@v4
+        with:
+          pattern: runtime-*
+          path: release-assets
+          merge-multiple: true
 
+      - name: Compare ZIP sizes
+        run: |
+          set -euo pipefail
+          shopt -s nullglob
+          archives=(release-assets/*.zip)
+          if [ "${#archives[@]}" -ne 3 ]; then
+            echo "Expected three module ZIPs; found ${#archives[@]}"
+            ls -lah release-assets
+            exit 1
+          fi
+          {
+            echo "## Split LibreOffice WASM sizes"
+            echo
+            echo "| ZIP | ZIP size | Raw WASM size |"
+            echo "|---|---:|---:|"
+            total_zip_bytes=0
+            total_wasm_bytes=0
+            for archive in "${archives[@]}"; do
+              zip_bytes=$(stat -c '%s' "$archive")
+              wasm_bytes=$(unzip -p "$archive" soffice.wasm | wc -c)
+              zip_mib=$(awk -v bytes="$zip_bytes" 'BEGIN { printf "%.1f MiB", bytes / 1048576 }')
+              wasm_mib=$(awk -v bytes="$wasm_bytes" 'BEGIN { printf "%.1f MiB", bytes / 1048576 }')
+              echo "| $(basename "$archive") | $zip_mib | $wasm_mib |"
+              total_zip_bytes=$((total_zip_bytes + zip_bytes))
+              total_wasm_bytes=$((total_wasm_bytes + wasm_bytes))
+            done
+            total_zip_mib=$(awk -v bytes="$total_zip_bytes" 'BEGIN { printf "%.1f MiB", bytes / 1048576 }')
+            total_wasm_mib=$(awk -v bytes="$total_wasm_bytes" 'BEGIN { printf "%.1f MiB", bytes / 1048576 }')
+            echo "| Total of all three | $total_zip_mib | $total_wasm_mib |"
+          } >> "$GITHUB_STEP_SUMMARY"
+          ls -lh release-assets
 
+      - name: Publish ZIPs as release assets
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          set -euo pipefail
+          tag="wasm-split-$GITHUB_RUN_NUMBER-$GITHUB_RUN_ATTEMPT"
+          gh release create "$tag" \
+            --repo "$GITHUB_REPOSITORY" \
+            --prerelease \
+            --target "$GITHUB_SHA" \
+            --title "LibreOffice WASM split modules $GITHUB_RUN_NUMBER.$GITHUB_RUN_ATTEMPT" \
+            --notes "Separate Writer, Calc, and Impress WASM builds from LibreOffice $LO_COMMIT using recipe $UPSTREAM_REF." \
+            release-assets/word-pdf.zip \
+            release-assets/excel-pdf.zip \
+            release-assets/ppt-pdf.zip
